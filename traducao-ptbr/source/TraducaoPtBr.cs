@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
-using ImGuiNET;
+using Hexa.NET.ImGui;
 using RecompOne.Runtime.Cdrom;
 using RecompOne.Runtime.Events;
 using RecompOne.Runtime.Modding;
@@ -93,7 +93,15 @@ public class TraducaoPtBrMod : IMod
     {
         if (patch == null) return;
         var fs = RecompOne.Runtime.Runtime.Cd?.Fs;
-        if (fs != null && fs.Image is not PatchedDiscImage) Apply();
+        if (fs == null || fs.Image is PatchedDiscImage) return;
+        try { Apply(); }
+        catch (Exception ex)
+        {
+            // Don't retry a failed patch on every frame.
+            patch = null;
+            status = "Erro: " + ex.Message;
+            Console.Error.WriteLine("[PT-BR] " + ex);
+        }
     }
 
     private void Apply()
@@ -136,9 +144,27 @@ public class TraducaoPtBrMod : IMod
         public byte[] ReadSectorData(int lba, int size)
         {
             byte[] data = Inner.ReadSectorData(lba, size);
-            patch.ApplyTo(lba, DataOffset(size), data);
+            if (IsDataSector(lba))
+                patch.ApplyTo(lba, DataOffset(size), data);
             return data;
         }
+
+        public void ReadSectorData(int lba, Span<byte> destination)
+        {
+            Inner.ReadSectorData(lba, destination);
+            if (IsDataSector(lba))
+                patch.ApplyTo(lba, DataOffset(destination.Length), destination);
+        }
+
+        public byte[] ReadRawSector(int lba)
+        {
+            byte[] data = Inner.ReadRawSector(lba);
+            if (IsDataSector(lba))
+                patch.ApplyTo(lba, 0, data);
+            return data;
+        }
+
+        private bool IsDataSector(int lba) => lba >= 0 && lba < Inner.DataSectors;
 
         // Mesma regra do recomp para MODE2/2352: de onde começam os bytes devolvidos dentro do setor bruto.
         private static int DataOffset(int size) => size >= 2340 ? 12 : size >= 2329 ? 16 : 24;
@@ -204,7 +230,7 @@ public class TraducaoPtBrMod : IMod
             s.Mask[inSector] = true;
         }
 
-        public void ApplyTo(int lba, int dataOffset, byte[] data)
+        public void ApplyTo(int lba, int dataOffset, Span<byte> data)
         {
             if (!sectors.TryGetValue(lba, out var s)) return;
             int len = Math.Min(data.Length, RawSectorSize - dataOffset);
@@ -215,6 +241,12 @@ public class TraducaoPtBrMod : IMod
         // O PPF guarda 1024 bytes da imagem original a partir do offset 0x9320 (setor 16, byte 32 do setor bruto).
         public bool MatchesDisc(IDiscImage image)
         {
+            // The PPF uses raw offsets for the original MODE2/2352 data track.
+            var firstTrack = image.Tracks.FirstOrDefault();
+            if (firstTrack.Kind != DiscTrackKind.Data || firstTrack.StartLba != 0 ||
+                firstTrack.SectorSize != RawSectorSize || image.DataSectors <= 16)
+                return false;
+
             if (blockCheck == null) return true;
             byte[] pvd = image.ReadSectorData(16, 2048); // dados do usuário começam no byte 24
             return pvd.AsSpan(8, 1024).SequenceEqual(blockCheck);
